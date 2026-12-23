@@ -974,6 +974,7 @@ async function registerCommands(readyClient) {
   for (const guildId of guildIds) {
     if (filesEnabled) add(guildId, filesCommand(transcriptIsForum));
     if (bugEnabled) add(guildId, bugCommand());
+    if (bugEnabled) add(guildId, bugPanelCommand());
   }
   const videoGuild = videoPingEnabled ? videoPingGuild(readyClient) : null;
   if (videoGuild) add(videoGuild.id, videoPingCommand());
@@ -1025,6 +1026,7 @@ async function forgetDeletedTickets(readyClient) {
 }
 
 const BUG_COMMAND_NAME = 'bug';
+const BUG_PANEL_COMMAND_NAME = 'bug-panel';
 const BUG_STATUSES = {
   new: { label: 'New', color: 0x5865f2 },
   review: { label: 'Under Review', color: 0xfee75c },
@@ -1147,6 +1149,30 @@ function bugCommand() {
   };
 }
 
+function bugPanelCommand() {
+  return {
+    name: BUG_PANEL_COMMAND_NAME,
+    description: 'Post a button in this channel that does the same as /bug',
+    defaultMemberPermissions: PermissionFlagsBits.ManageGuild,
+    contexts: [0],
+  };
+}
+
+function bugPanel() {
+  return {
+    embeds: [
+      {
+        title: 'Help us improve the game',
+        description:
+          'Is something not working right? Tell us what went wrong in a short form.\n' +
+          'Have a video or a screenshot of the console (/console or F9) ready. You can also type /bug.',
+        color: 0x5865f2,
+      },
+    ],
+    components: [{ type: 1, components: [{ type: 2, style: 1, label: 'Report a bug', emoji: { name: '🐛' }, custom_id: 'bug:start' }] }],
+  };
+}
+
 function bugForm(typeIndex) {
   const form = BUG_FORMS[typeIndex];
   return {
@@ -1212,29 +1238,63 @@ function findTag(forum, name) {
 }
 
 function isBugInteraction(interaction) {
-  if (interaction.isChatInputCommand?.() && interaction.commandName === BUG_COMMAND_NAME) return true;
+  if (interaction.isChatInputCommand?.()) return [BUG_COMMAND_NAME, BUG_PANEL_COMMAND_NAME].includes(interaction.commandName);
+  if (interaction.customId === 'bug:start' || interaction.customId === 'bug:type') return true;
   if (interaction.isModalSubmit?.() && String(interaction.customId).startsWith('bug:form:')) return true;
   return Boolean(interaction.isButton?.() && String(interaction.customId).startsWith('bug:status:'));
 }
 
 async function handleBugInteraction(interaction) {
-  if (interaction.isChatInputCommand?.()) return openBugForm(interaction);
+  if (interaction.commandName === BUG_PANEL_COMMAND_NAME) return postBugPanel(interaction);
+  if (interaction.customId === 'bug:start') return askForBugType(interaction);
+  if (interaction.customId === 'bug:type') return openBugForm(interaction, interaction.values[0]);
+  if (interaction.isChatInputCommand?.()) return openBugForm(interaction, interaction.options.getString('type') ?? '');
   if (interaction.isModalSubmit?.()) return sendBugReport(interaction);
   return setBugStatus(interaction);
 }
 
-async function openBugForm(interaction) {
-  const type = interaction.options.getString('type') ?? '';
+async function postBugPanel(interaction) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  if (!interaction.channel) {
+    await interaction.editReply("I can't see this channel. Give me View Channel and Send Messages here, then try again.");
+    return;
+  }
+  await interaction.channel.send(bugPanel());
+  const target = bugChannelFor(interaction);
+  const isHere = [interaction.channelId, interaction.channel.parentId].includes(target);
+  await interaction.editReply(
+    `✅ The bug button is posted. This keeps working after a restart, so you only need to do it once.${isHere ? '' : `\nThis is not one of the bug channels, so reports from this button count as /bug in <#${target}>.`}`,
+  );
+}
+
+async function refuseWhileWaiting(interaction) {
+  const waitMs = (bugCooldowns.get(interaction.user.id) ?? -Infinity) + config.bugCooldownSeconds * 1000 - Date.now();
+  if (waitMs <= 0) return false;
+  await interaction.reply({ content: `You can send another bug report in ${Math.ceil(waitMs / 1000)} second(s).`, flags: MessageFlags.Ephemeral });
+  return true;
+}
+
+async function askForBugType(interaction) {
+  if (await refuseWhileWaiting(interaction)) return;
+  await interaction.reply({
+    content: 'What kind of bug is it?',
+    components: [
+      {
+        type: 1,
+        components: [{ type: 3, custom_id: 'bug:type', placeholder: 'Pick the type of bug', options: BUG_FORMS.map((form) => ({ label: form.name, value: form.name })) }],
+      },
+    ],
+    flags: MessageFlags.Ephemeral,
+  });
+}
+
+async function openBugForm(interaction, type) {
   const index = BUG_FORMS.findIndex((form) => form.name === type);
   if (index === -1) {
     await interaction.reply({ content: 'Pick a bug type from the list.', flags: MessageFlags.Ephemeral });
     return;
   }
-  const waitMs = (bugCooldowns.get(interaction.user.id) ?? -Infinity) + config.bugCooldownSeconds * 1000 - Date.now();
-  if (waitMs > 0) {
-    await interaction.reply({ content: `You can send another bug report in ${Math.ceil(waitMs / 1000)} second(s).`, flags: MessageFlags.Ephemeral });
-    return;
-  }
+  if (await refuseWhileWaiting(interaction)) return;
   await interaction.showModal({ toJSON: () => bugForm(index) });
 }
 
@@ -2735,7 +2795,7 @@ if (filesEnabled || bugEnabled) {
       handleBugInteraction(interaction).catch(async (err) => {
         console.error('A /bug report failed:', err);
         const noAccess = err.code === 50001 || err.code === 50013;
-        const text = interaction.isButton?.()
+        const text = String(interaction.customId).startsWith('bug:status:')
           ? `Could not change the status: ${noAccess ? 'I am missing permissions in this channel.' : err.message}`
           : noAccess
             ? "I can't post in the bug report channel right now, so your report was not sent. Please tell the staff."
