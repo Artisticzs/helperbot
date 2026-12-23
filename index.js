@@ -62,10 +62,24 @@ const config = {
   privateBugChannelIds: splitList(process.env.PRIVATE_BUG_CHANNEL_IDS),
   bugStaffChannelId: splitList(process.env.BUG_STAFF_CHANNEL_ID)[0] ?? '',
   commandOnlyChannelIds: splitList(process.env.COMMAND_ONLY_CHANNEL_IDS),
+  creatorRoleIds: splitList(process.env.CREATOR_ROLE_IDS),
+  videoPingRoleId: splitList(process.env.VIDEO_PING_ROLE_ID || process.env.EVENT_PING_ROLE_ID)[0] ?? '',
+  videoPingChannelIds: splitList(process.env.VIDEO_PING_CHANNEL_IDS),
+  videoPingCooldownSeconds: env('VIDEO_PING_COOLDOWN_SECONDS') ? Number(env('VIDEO_PING_COOLDOWN_SECONDS')) : 60,
+  appealCategoryIds: {
+    gameban: splitList(process.env.APPEAL_GAME_BAN_CATEGORY_ID)[0] ?? '',
+    gamewarn: splitList(process.env.APPEAL_GAME_WARNING_CATEGORY_ID)[0] ?? '',
+    discordban: splitList(process.env.APPEAL_DISCORD_BAN_CATEGORY_ID)[0] ?? '',
+    discordwarn: splitList(process.env.APPEAL_DISCORD_WARNING_CATEGORY_ID)[0] ?? '',
+  },
+  appealStaffRoleIds: splitList(process.env.APPEAL_STAFF_ROLE_IDS),
+  appealPingRoleId: splitList(process.env.APPEAL_PING_ROLE_ID)[0] ?? '',
 };
 const filesEnabled = config.transcriptChannelId !== '';
 const bugEnabled = config.bugChannelIds.length > 0;
 const commandOnlyEnabled = config.commandOnlyChannelIds.length > 0;
+const videoPingEnabled = config.creatorRoleIds.length > 0 || config.videoPingRoleId !== '';
+const appealsEnabled = config.appealStaffRoleIds.length > 0 || config.appealPingRoleId !== '' || Object.values(config.appealCategoryIds).some(Boolean);
 if (bugEnabled) {
   if (Number.isNaN(config.bugCooldownSeconds) || config.bugCooldownSeconds < 0) problems.push('BUG_COOLDOWN_SECONDS must be a number of seconds, such as 60.');
   if (config.privateBugChannelIds.length > 0 && !config.bugStaffChannelId) {
@@ -75,8 +89,28 @@ if (bugEnabled) {
 }
 
 if (!config.token) problems.push('DISCORD_TOKEN is empty (Developer Portal -> your app -> Bot -> Reset Token).');
-if (!filesEnabled && !bugEnabled) {
-  problems.push('TRANSCRIPT_CHANNEL_ID and BUG_CHANNEL_ID are both empty. Set one or both: TRANSCRIPT_CHANNEL_ID turns on /ticket-files, BUG_CHANNEL_ID turns on /bug.');
+if (!filesEnabled && !bugEnabled && !videoPingEnabled && !appealsEnabled) {
+  problems.push(
+    'Every feature is off. Set at least one: TRANSCRIPT_CHANNEL_ID turns on /ticket-files, BUG_CHANNEL_ID turns on /bug, ' +
+      'VIDEO_PING_ROLE_ID with CREATOR_ROLE_IDS turns on /video-ping, and the APPEAL_ settings turn on the appeal tickets.',
+  );
+}
+if (videoPingEnabled) {
+  if (config.creatorRoleIds.length === 0) problems.push('CREATOR_ROLE_IDS is empty. Set it to the content creator role, the one that may use /video-ping.');
+  if (!config.videoPingRoleId) problems.push('VIDEO_PING_ROLE_ID is empty. Set it to the role that /video-ping pings.');
+  if (splitList(process.env.VIDEO_PING_ROLE_ID).length > 1) problems.push('VIDEO_PING_ROLE_ID takes one role ID, not a list.');
+  if (Number.isNaN(config.videoPingCooldownSeconds) || config.videoPingCooldownSeconds < 0) problems.push('VIDEO_PING_COOLDOWN_SECONDS must be a number of seconds, such as 60.');
+}
+if (appealsEnabled) {
+  if (!config.appealCategoryIds.gameban) problems.push('APPEAL_GAME_BAN_CATEGORY_ID is empty. Appeal tickets need a category for each type.');
+  if (!config.appealCategoryIds.gamewarn) problems.push('APPEAL_GAME_WARNING_CATEGORY_ID is empty. Appeal tickets need a category for each type.');
+  if (!config.appealCategoryIds.discordban) problems.push('APPEAL_DISCORD_BAN_CATEGORY_ID is empty. Appeal tickets need a category for each type.');
+  if (!config.appealCategoryIds.discordwarn) problems.push('APPEAL_DISCORD_WARNING_CATEGORY_ID is empty. Appeal tickets need a category for each type.');
+  if (config.appealStaffRoleIds.length === 0) problems.push('APPEAL_STAFF_ROLE_IDS is empty. Set it to the roles that may see and close appeal tickets.');
+  if (splitList(process.env.APPEAL_PING_ROLE_ID).length > 1) problems.push('APPEAL_PING_ROLE_ID takes one role ID, not a list.');
+  if (config.appealPingRoleId && config.appealStaffRoleIds.includes(config.appealPingRoleId)) {
+    problems.push('APPEAL_PING_ROLE_ID is also in APPEAL_STAFF_ROLE_IDS. Make a separate role for it: the button takes this role away again when a moderator turns pings off.');
+  }
 }
 if (filesEnabled && config.ticketParentIds.size === 0) {
   problems.push('TICKET_CATEGORY_IDS is empty (right-click the ticket category -> Copy Category ID). /ticket-files needs it.');
@@ -87,6 +121,8 @@ if (bugEnabled) idsToCheck.push(...config.bugChannelIds, ...config.bugStaffRoleI
 idsToCheck.push(...config.privateBugChannelIds);
 if (config.bugStaffChannelId) idsToCheck.push(config.bugStaffChannelId);
 idsToCheck.push(...config.commandOnlyChannelIds);
+idsToCheck.push(...config.creatorRoleIds, ...config.videoPingChannelIds, ...config.appealStaffRoleIds);
+idsToCheck.push(...[config.videoPingRoleId, config.appealPingRoleId, ...Object.values(config.appealCategoryIds)].filter(Boolean));
 for (const id of idsToCheck) {
   if (!isDiscordId(id)) problems.push(`"${id}" is not a Discord ID. IDs are 17-20 digits: turn on Developer Mode and use "Copy ID".`);
 }
@@ -107,6 +143,7 @@ function loadState() {
 
 const state = loadState();
 state.tickets ??= {};
+state.appealCounts ??= {};
 for (const record of Object.values(state.tickets)) {
   delete record.items;
   record.copiedIds ??= [];
@@ -916,11 +953,9 @@ async function runFilesCommand(interaction) {
 }
 
 async function registerCommands(readyClient) {
-  const commands = [];
-  if (filesEnabled) commands.push(filesCommand(transcriptIsForum));
-  if (bugEnabled) commands.push(bugCommand());
-  if (commands.length === 0) return;
-  const names = commands.map((c) => `/${c.name}`).join(' and ');
+  const byGuild = new Map();
+  const add = (guildId, command) => byGuild.set(guildId, [...(byGuild.get(guildId) ?? []), command]);
+
   const guildIds = new Set();
   const ids = [...config.ticketParentIds];
   if (filesEnabled) ids.push(config.transcriptChannelId);
@@ -930,6 +965,17 @@ async function registerCommands(readyClient) {
     if (channel?.guild) guildIds.add(channel.guild.id);
   }
   for (const guildId of guildIds) {
+    if (filesEnabled) add(guildId, filesCommand(transcriptIsForum));
+    if (bugEnabled) add(guildId, bugCommand());
+  }
+  const videoGuild = videoPingEnabled ? videoPingGuild(readyClient) : null;
+  if (videoGuild) add(videoGuild.id, videoPingCommand());
+  const appealGuild = appealsEnabled ? appealsGuild(readyClient) : null;
+  if (appealGuild) add(appealGuild.id, appealPanelCommand());
+  if (appealGuild && config.appealPingRoleId) add(appealGuild.id, appealPingPanelCommand());
+
+  for (const [guildId, commands] of byGuild) {
+    const names = commands.map((c) => `/${c.name}`).join(' and ');
     const guild = readyClient.guilds.cache.get(guildId);
     try {
       await guild.commands.set(commands);
@@ -1501,6 +1547,517 @@ async function checkCommandOnlyChannels(readyClient) {
   if (names.length > 0) console.log(`Command-only channels: ${names.join(', ')}. Ordinary messages there are removed.`);
 }
 
+function hasAnyRole(interaction, wanted) {
+  const roles = interaction.member?.roles;
+  const roleIds = roles?.cache ? [...roles.cache.keys()] : Array.isArray(roles) ? roles : [];
+  return wanted.some((id) => roleIds.includes(id));
+}
+
+const VIDEO_PING_COMMAND_NAME = 'video-ping';
+const videoPingAt = new Map();
+
+const videoPingGuild = (readyClient) => readyClient.guilds.cache.find((guild) => guild.roles.cache.has(config.videoPingRoleId)) ?? null;
+
+function videoPingCommand() {
+  return {
+    name: VIDEO_PING_COMMAND_NAME,
+    description: 'Ping the video role in this channel (content creators only)',
+    contexts: [0],
+    options: [{ type: 3, name: 'message', description: 'What to say with the ping, for example your video link', required: false, maxLength: 1500 }],
+  };
+}
+
+function videoPingRefusal(interaction) {
+  const F = PermissionFlagsBits;
+  if (!hasAnyRole(interaction, config.creatorRoleIds)) return 'Only content creators can use /video-ping.';
+  const channel = interaction.channel;
+  if (!channel || typeof channel.send !== 'function') return "I can't post in this channel.";
+  const send = channel.isThread?.() ? F.SendMessagesInThreads : F.SendMessages;
+
+  const here = [channel.id, channel.parentId];
+  if (config.videoPingChannelIds.length > 0) {
+    if (!config.videoPingChannelIds.some((id) => here.includes(id))) {
+      return `Use /video-ping in ${config.videoPingChannelIds.map((id) => `<#${id}>`).join(' or ')}.`;
+    }
+  } else if (config.commandOnlyChannelIds.includes(channel.id) || !interaction.memberPermissions?.has(send)) {
+    return "You can't send messages in this channel, so you can't ping from here either.";
+  }
+
+  const mine = interaction.appPermissions;
+  if (mine && !mine.has([F.ViewChannel, send])) return "I can't post in this channel. Please ask an admin to give me View Channel and Send Messages here.";
+  const role = interaction.guild?.roles.cache.get(config.videoPingRoleId);
+  if (mine && !role?.mentionable && !mine.has(F.MentionEveryone)) {
+    return 'I\'m not allowed to ping roles here. Please ask an admin to give me the "Mention @everyone, @here, and All Roles" permission.';
+  }
+  const waitMs = (videoPingAt.get(interaction.user.id) ?? -Infinity) + config.videoPingCooldownSeconds * 1000 - Date.now();
+  if (waitMs > 0) return `You can ping again in ${Math.ceil(waitMs / 1000)} second(s).`;
+  return null;
+}
+
+async function runVideoPing(interaction) {
+  const refusal = videoPingRefusal(interaction);
+  if (refusal) {
+    await interaction.reply({ content: refusal, flags: MessageFlags.Ephemeral });
+    return;
+  }
+  const previous = videoPingAt.get(interaction.user.id);
+  videoPingAt.set(interaction.user.id, Date.now());
+  try {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const text = interaction.options.getString('message')?.trim();
+    const sent = await interaction.channel.send({
+      content: `<@&${config.videoPingRoleId}>${text ? ` ${text}` : ''}\n-# Video ping by <@${interaction.user.id}>`,
+      // Only the video role can ever be pinged, whatever the creator types in the message.
+      allowedMentions: { parse: [], roles: [config.videoPingRoleId] },
+    });
+    await interaction.editReply(`✅ Pinged <@&${config.videoPingRoleId}>: ${sent.url}`);
+  } catch (err) {
+    if (previous === undefined) videoPingAt.delete(interaction.user.id);
+    else videoPingAt.set(interaction.user.id, previous);
+    throw err;
+  }
+}
+
+function checkVideoPing(readyClient) {
+  const F = PermissionFlagsBits;
+  const guild = videoPingGuild(readyClient);
+  if (!guild) {
+    console.warn(`Warning: the bot can't find a role with the ID in VIDEO_PING_ROLE_ID (${config.videoPingRoleId}) in any of its servers, so /video-ping is off.`);
+    return;
+  }
+  const role = guild.roles.cache.get(config.videoPingRoleId);
+  if (role.mentionable) {
+    console.warn(`Warning: "Allow anyone to @mention this role" is on for @${role.name}, so everyone can ping it. Turn it off to keep it to /video-ping.`);
+  }
+  const names = [];
+  for (const id of config.creatorRoleIds) {
+    const creator = guild.roles.cache.get(id);
+    if (!creator) {
+      console.warn(`Warning: CREATOR_ROLE_IDS has ${id}, but ${guild.name} has no role with that ID.`);
+      continue;
+    }
+    names.push(`@${creator.name}`);
+    if (creator.permissions.has(F.MentionEveryone)) {
+      console.warn(`Warning: @${creator.name} has the "Mention @everyone, @here, and All Roles" permission, so it can ping every role. Turn it off for that role.`);
+    }
+    const open = guild.channels.cache.filter((c) => c.permissionOverwrites?.cache.get(id)?.allow.has(F.MentionEveryone));
+    if (open.size > 0) {
+      console.warn(`Warning: @${creator.name} is allowed to ping every role in ${open.map((c) => `#${c.name}`).join(', ')}. Remove that from the channel permissions.`);
+    }
+  }
+  if (guild.roles.everyone?.permissions.has(F.MentionEveryone)) {
+    console.warn(`Warning: @everyone in ${guild.name} may ping every role. Turn off "Mention @everyone, @here, and All Roles" for @everyone.`);
+  }
+  if (!role.mentionable && guild.members.me && !guild.members.me.permissions.has(F.MentionEveryone)) {
+    console.warn(`Warning: the bot needs "Mention @everyone, @here, and All Roles" in ${guild.name}, or /video-ping can't ping @${role.name}.`);
+  }
+  if (names.length > 0) console.log(`Video pings: on. ${names.join(', ')} can ping @${role.name} with /video-ping.`);
+}
+
+const APPEAL_PANEL_COMMAND_NAME = 'appeal-panel';
+const APPEAL_PING_PANEL_COMMAND_NAME = 'appeal-ping-panel';
+// "code" is the start of the ticket channel's name, for example gs-banned-001. Ticket names may only use lowercase letters, numbers and dashes.
+const APPEAL_TYPES = {
+  gameban: { label: 'In-Game Ban', code: 'gs-banned', emoji: '🔨', color: 0xed4245, notice: 'ban', where: 'in-game' },
+  gamewarn: { label: 'In-Game Warning', code: 'gs-warned', emoji: '⚠️', color: 0xfee75c, notice: 'warning', where: 'in-game' },
+  discordban: { label: 'Discord Ban', code: 'dc-banned', emoji: '🔨', color: 0xed4245, notice: 'ban', where: 'Discord' },
+  discordwarn: { label: 'Discord Warning', code: 'dc-warned', emoji: '⚠️', color: 0xfee75c, notice: 'warning', where: 'Discord' },
+};
+
+const TICKET_MEMBER_PERMISSIONS = ['ViewChannel', 'SendMessages', 'ReadMessageHistory', 'AttachFiles', 'EmbedLinks'];
+
+const appealsGuild = (readyClient) =>
+  Object.values(config.appealCategoryIds)
+    .map((id) => readyClient.channels.cache.get(id)?.guild)
+    .find(Boolean) ?? null;
+
+function appealPanelCommand() {
+  return {
+    name: APPEAL_PANEL_COMMAND_NAME,
+    description: 'Post the message with the appeal buttons in this channel',
+    defaultMemberPermissions: PermissionFlagsBits.ManageGuild,
+    contexts: [0],
+  };
+}
+
+function appealPingPanelCommand() {
+  return {
+    name: APPEAL_PING_PANEL_COMMAND_NAME,
+    description: 'Post the button that lets moderators turn pings for new appeals on or off',
+    defaultMemberPermissions: PermissionFlagsBits.ManageGuild,
+    contexts: [0],
+  };
+}
+
+function appealPingPanel() {
+  return {
+    embeds: [
+      {
+        title: 'Pings for new appeals',
+        description: 'Staff only. Press the button to get pinged when someone opens an appeal ticket. Press it again to turn the pings off.',
+        color: 0x5865f2,
+      },
+    ],
+    components: [{ type: 1, components: [{ type: 2, style: 1, label: 'Appeal pings on/off', emoji: { name: '🔔' }, custom_id: 'appeal:pings:toggle' }] }],
+  };
+}
+
+function appealPanel() {
+  return {
+    embeds: [
+      {
+        title: 'Appeal a ban or warning',
+        description:
+          'Press the button for what you want to appeal and fill in the short form. ' +
+          'A private ticket then opens that only you and the staff can see.',
+        color: 0x5865f2,
+      },
+    ],
+    components: [
+      {
+        type: 1,
+        components: Object.entries(APPEAL_TYPES).map(([key, t]) => ({
+          type: 2,
+          style: 2,
+          label: t.label,
+          emoji: { name: t.emoji },
+          custom_id: `appeal:open:${key}`,
+        })),
+      },
+    ],
+  };
+}
+
+function appealForm(key) {
+  const t = APPEAL_TYPES[key];
+  const input = (id, style, max) => ({ type: 4, custom_id: id, style, required: true, max_length: max });
+  return {
+    title: `${t.label} Appeal`,
+    custom_id: `appeal:form:${key}`,
+    components: [
+      {
+        type: 18,
+        label: `Your ${t.where} username`,
+        description: `The exact name of the account that got the ${t.notice}`,
+        component: input('username', 1, 100),
+      },
+      {
+        type: 18,
+        label: `Your ${t.notice} notice`,
+        description: `What the ${t.notice} message says: the reason, the date, and how long it lasts`,
+        component: input('notice', 2, 1000),
+      },
+      {
+        type: 18,
+        label: `Why should your ${t.notice} be removed?`,
+        description: 'Explain what happened in your own words',
+        component: input('reason', 2, 2000),
+      },
+      {
+        type: 18,
+        label: `Screenshot of the ${t.notice} notice`,
+        description: 'Optional, but it helps the staff check your appeal faster',
+        component: { type: 19, custom_id: 'media', min_values: 0, max_values: 3, required: false },
+      },
+    ],
+  };
+}
+
+function appealCard(key, appeal) {
+  const t = APPEAL_TYPES[key];
+  const fields = [{ name: 'Opened by', value: `<@${appeal.user.id}> (${escapeMd(appeal.user.username)})` }];
+  if (appeal.notAttached.length > 0) {
+    fields.push({ name: 'Not attached', value: appeal.notAttached.map((f) => `${escapeMd(f.name)}: ${f.reason}`).join('\n').slice(0, 1024) });
+  }
+  return {
+    title: `${t.label} Appeal`,
+    description: [
+      `**${t.where === 'Discord' ? 'Discord' : 'In-game'} username**\n${escapeMd(appeal.username)}`,
+      `**${t.notice === 'ban' ? 'Ban' : 'Warning'} notice**\n${appeal.notice}`,
+      `**Why the ${t.notice} should be removed**\n${appeal.reason}`,
+    ].join('\n\n'),
+    color: t.color,
+    fields,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+const appealButton = (action, label, style, userId) => ({ type: 2, style, label, custom_id: `appeal:${action}:${userId}` });
+const openTicketButtons = (userId) => ({ type: 1, components: [appealButton('close', 'Close ticket', 4, userId)] });
+const closedTicketButtons = (userId) => ({
+  type: 1,
+  components: [appealButton('reopen', 'Reopen', 2, userId), appealButton('delete', 'Delete ticket', 4, userId)],
+});
+
+function isAppealInteraction(interaction) {
+  if (interaction.isChatInputCommand?.()) return [APPEAL_PANEL_COMMAND_NAME, APPEAL_PING_PANEL_COMMAND_NAME].includes(interaction.commandName);
+  return Boolean((interaction.isButton?.() || interaction.isModalSubmit?.()) && String(interaction.customId).startsWith('appeal:'));
+}
+
+async function handleAppealInteraction(interaction) {
+  if (interaction.isChatInputCommand?.()) return postAppealPanel(interaction);
+  const [, action, value] = String(interaction.customId).split(':');
+  if (action === 'form') return createAppealTicket(interaction, value);
+  if (action === 'open') return openAppealForm(interaction, value);
+  if (action === 'pings') return toggleAppealPings(interaction);
+  if (!hasAnyRole(interaction, config.appealStaffRoleIds) && !interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels)) {
+    await interaction.reply({ content: 'Only staff can do that.', flags: MessageFlags.Ephemeral });
+    return undefined;
+  }
+  if (action === 'close') return closeAppealTicket(interaction, value);
+  if (action === 'reopen') return reopenAppealTicket(interaction, value);
+  if (action === 'delete') return deleteAppealTicket(interaction);
+  return undefined;
+}
+
+function appealErrorText(interaction, err) {
+  if (interaction.isChatInputCommand?.()) return `The panel was not posted: ${err.code === 50001 || err.code === 50013 ? "I can't post in this channel." : err.message}`;
+  if (interaction.isModalSubmit?.() || String(interaction.customId).startsWith('appeal:open:')) {
+    return "Something went wrong, so your appeal was not sent. Please tell the staff, and try again later.";
+  }
+  if (err.code === 50001 || err.code === 50013) return "I'm missing permissions for that. I need Manage Channels and Manage Roles in this server.";
+  return `That didn't work: ${err.message}`;
+}
+
+async function postAppealPanel(interaction) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  if (!interaction.channel) {
+    await interaction.editReply("I can't see this channel. Give me View Channel and Send Messages here, then try again.");
+    return;
+  }
+  const forPings = interaction.commandName === APPEAL_PING_PANEL_COMMAND_NAME;
+  await interaction.channel.send(forPings ? appealPingPanel() : appealPanel());
+  await interaction.editReply(`✅ The ${forPings ? 'ping button is' : 'appeal buttons are'} posted. This keeps working after a restart, so you only need to do it once.`);
+}
+
+async function toggleAppealPings(interaction) {
+  const roleId = config.appealPingRoleId;
+  if (!roleId) {
+    await interaction.reply({ content: 'Appeal pings are not set up right now.', flags: MessageFlags.Ephemeral });
+    return;
+  }
+  const isOn = hasAnyRole(interaction, [roleId]);
+  // Anyone who left the staff can still turn their pings off.
+  if (!isOn && !hasAnyRole(interaction, config.appealStaffRoleIds) && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+    await interaction.reply({ content: 'Only staff can turn on appeal pings.', flags: MessageFlags.Ephemeral });
+    return;
+  }
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  try {
+    if (isOn) await interaction.member.roles.remove(roleId, 'Turned appeal pings off');
+    else await interaction.member.roles.add(roleId, 'Turned appeal pings on');
+  } catch (err) {
+    console.error(`Could not change the appeal ping role of ${interaction.user.username}: ${err.message}`);
+    await interaction.editReply(
+      err.code === 50013
+        ? `I can't change <@&${roleId}>. Please ask an admin to give me Manage Roles, and to move my role above it in Server Settings → Roles.`
+        : `That didn't work: ${err.message}`,
+    );
+    return;
+  }
+  await interaction.editReply(
+    isOn ? "🔕 Appeal pings are off. You won't be pinged for new appeals." : "🔔 Appeal pings are on. You'll be pinged when a new appeal ticket opens. Press the button again to turn them off.",
+  );
+}
+
+const appealTopic = (key, userId) => `${APPEAL_TYPES[key].label} Appeal · opened by <@${userId}>`;
+
+function findOpenAppeal(guild, key, userId) {
+  return guild?.channels.cache.find(
+    (channel) => channel.topic === appealTopic(key, userId) && channel.permissionOverwrites?.cache.get(userId)?.allow.has(PermissionFlagsBits.ViewChannel),
+  );
+}
+
+const alreadyOpenText = (key, channel) => `You already have an open ${APPEAL_TYPES[key].label} appeal: <#${channel.id}>. Please add anything new there.`;
+
+async function openAppealForm(interaction, key) {
+  if (!APPEAL_TYPES[key]) {
+    await interaction.reply({ content: 'That button is out of date. Please ask the staff to post the appeal buttons again.', flags: MessageFlags.Ephemeral });
+    return;
+  }
+  const existing = findOpenAppeal(interaction.guild, key, interaction.user.id);
+  if (existing) {
+    await interaction.reply({ content: alreadyOpenText(key, existing), flags: MessageFlags.Ephemeral });
+    return;
+  }
+  await interaction.showModal({ toJSON: () => appealForm(key) });
+}
+
+function nextAppealNumber(guild, key) {
+  const pattern = new RegExp(`^${APPEAL_TYPES[key].code}-(\\d+)$`);
+  let highest = state.appealCounts[key] ?? 0;
+  for (const channel of guild.channels.cache.values()) {
+    const found = pattern.exec(channel.name ?? '');
+    if (found) highest = Math.max(highest, Number(found[1]));
+  }
+  return highest + 1;
+}
+
+async function downloadUploads(uploads, limit) {
+  const files = [];
+  const notAttached = [];
+  for (const file of uploads) {
+    const name = file.name || 'file';
+    if ((file.size ?? 0) > limit) {
+      notAttached.push({ name, reason: `over the ${toMb(limit)} limit` });
+      continue;
+    }
+    try {
+      files.push({ attachment: await fetchFile(file.url), name });
+    } catch {
+      notAttached.push({ name, reason: 'could not download' });
+    }
+  }
+  return { files, notAttached };
+}
+
+async function createAppealTicket(interaction, key) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const type = APPEAL_TYPES[key];
+  const { user, guild } = interaction;
+  const category = await client.channels.fetch(config.appealCategoryIds[key]).catch(() => null);
+  if (category?.type !== ChannelType.GuildCategory || category.guild.id !== guild?.id) {
+    throw new Error(`the category for ${type.label} appeals (${config.appealCategoryIds[key]}) is not a category the bot can see in this server`);
+  }
+
+  const text = (id) => interaction.fields.getTextInputValue(id).trim() || '-';
+  const uploads = [...(interaction.fields.getUploadedFiles('media')?.values() ?? [])];
+  const { files, notAttached } = await downloadUploads(uploads, uploadLimitBytes(guild));
+  const appeal = { user, username: text('username'), notice: text('notice'), reason: text('reason'), notAttached };
+
+  // One at a time, so two people never get the same ticket number.
+  const { channel, existing } = await withLock('appeals', async () => {
+    const open = findOpenAppeal(guild, key, user.id);
+    if (open) return { existing: open };
+    const number = nextAppealNumber(guild, key);
+    const allow = TICKET_MEMBER_PERMISSIONS;
+    const created = await guild.channels
+      .create({
+        name: `${type.code}-${String(number).padStart(3, '0')}`,
+        type: ChannelType.GuildText,
+        parent: category.id,
+        topic: appealTopic(key, user.id),
+        permissionOverwrites: [
+          { id: guild.id, type: OverwriteType.Role, deny: [PermissionFlagsBits.ViewChannel] },
+          { id: client.user.id, type: OverwriteType.Member, allow },
+          { id: user.id, type: OverwriteType.Member, allow },
+          ...config.appealStaffRoleIds.filter((id) => guild.roles.cache.has(id)).map((id) => ({ id, type: OverwriteType.Role, allow })),
+        ],
+      })
+      .catch((err) => {
+        if (/MAX_CHANNELS/.test(err.message)) console.error(`The category "${category.name}" is full (Discord allows 50 channels in one). Delete closed tickets there.`);
+        throw err;
+      });
+    state.appealCounts[key] = number;
+    saveState();
+    return { channel: created };
+  });
+  if (existing) {
+    await interaction.editReply(alreadyOpenText(key, existing));
+    return;
+  }
+
+  const pingRoleId = guild.roles.cache.has(config.appealPingRoleId) ? config.appealPingRoleId : null;
+  const send = (withFiles) =>
+    channel.send({
+      content:
+        `<@${user.id}>, thanks for your appeal. The staff will answer you here. If you have more proof, you can post it in this ticket.` +
+        (pingRoleId ? `\n-# New ${type.label} appeal for <@&${pingRoleId}>` : ''),
+      embeds: [appealCard(key, appeal)],
+      files: withFiles,
+      components: [openTicketButtons(user.id)],
+      allowedMentions: { users: [user.id], roles: pingRoleId ? [pingRoleId] : [] },
+    });
+  try {
+    await send(files).catch((err) => {
+      if (files.length === 0) throw err;
+      console.warn(`Could not upload the screenshots of #${channel.name} (${err.message}), so the appeal was posted without them.`);
+      for (const f of files) appeal.notAttached.push({ name: f.name, reason: 'upload failed' });
+      return send([]);
+    });
+  } catch (err) {
+    await channel.delete().catch(() => {});
+    throw err;
+  }
+
+  let reply = `✅ Your appeal ticket is open: <#${channel.id}>`;
+  if (appeal.notAttached.length > 0) reply += `\n⚠️ ${appeal.notAttached.length} screenshot(s) could not be attached. Please post them in the ticket.`;
+  await interaction.editReply(reply);
+}
+
+async function closeAppealTicket(interaction, userId) {
+  await interaction.deferUpdate();
+  await interaction.channel.permissionOverwrites.delete(userId, `Ticket closed by ${interaction.user.username}`);
+  await interaction.editReply({ components: [] });
+  await interaction.channel.send({
+    content: `🔒 Closed by <@${interaction.user.id}>. <@${userId}> can no longer see this ticket.`,
+    components: [closedTicketButtons(userId)],
+    allowedMentions: { parse: [] },
+  });
+}
+
+async function reopenAppealTicket(interaction, userId) {
+  await interaction.deferUpdate();
+  const allow = Object.fromEntries(TICKET_MEMBER_PERMISSIONS.map((name) => [name, true]));
+  await interaction.channel.permissionOverwrites.edit(userId, allow, { type: OverwriteType.Member, reason: `Ticket reopened by ${interaction.user.username}` });
+  await interaction.editReply({ components: [] });
+  await interaction.channel.send({
+    content: `🔓 Reopened by <@${interaction.user.id}>. <@${userId}>, you can see this ticket again.`,
+    components: [openTicketButtons(userId)],
+    allowedMentions: { users: [userId] },
+  });
+}
+
+async function deleteAppealTicket(interaction) {
+  await interaction.deferUpdate();
+  await interaction.channel.delete(`Ticket deleted by ${interaction.user.username}`);
+}
+
+function checkAppeals(readyClient) {
+  const guild = appealsGuild(readyClient);
+  if (!guild) {
+    console.warn("Warning: the bot can't find any of the APPEAL_ categories, so appeal tickets are off. Is the bot in that server, and are the IDs right?");
+    return;
+  }
+  const places = [];
+  for (const [key, t] of Object.entries(APPEAL_TYPES)) {
+    const id = config.appealCategoryIds[key];
+    const category = readyClient.channels.cache.get(id);
+    if (category?.type !== ChannelType.GuildCategory || category.guild.id !== guild.id) {
+      console.warn(`Warning: the category for ${t.label} appeals (${id}) is not a category the bot can see in ${guild.name}, so those appeals can't be opened.`);
+      continue;
+    }
+    places.push(`${t.code}-001 in "${category.name}"`);
+  }
+  for (const id of config.appealStaffRoleIds) {
+    if (!guild.roles.cache.has(id)) console.warn(`Warning: APPEAL_STAFF_ROLE_IDS has ${id}, but ${guild.name} has no role with that ID.`);
+  }
+  const needed = ['ManageChannels', 'ManageRoles', ...TICKET_MEMBER_PERMISSIONS];
+  if (guild.members.me && !guild.members.me.permissions.has(needed)) {
+    console.warn(
+      `Warning: in ${guild.name} the bot needs View Channels, Manage Channels, Manage Roles, Send Messages, Embed Links, Attach Files ` +
+        'and Read Message History, or it can\'t make and close appeal tickets.',
+    );
+  }
+  console.log(`Appeal tickets: on in ${guild.name} (${places.join(', ')}). Post the buttons once with /${APPEAL_PANEL_COMMAND_NAME}.`);
+  if (config.appealPingRoleId) checkAppealPings(guild);
+}
+
+function checkAppealPings(guild) {
+  const role = guild.roles.cache.get(config.appealPingRoleId);
+  if (!role) {
+    console.warn(`Warning: APPEAL_PING_ROLE_ID is ${config.appealPingRoleId}, but ${guild.name} has no role with that ID, so nobody gets pinged for new appeals.`);
+    return;
+  }
+  if (!role.editable) {
+    console.warn(`Warning: the bot can't give out @${role.name}. It needs Manage Roles, and its own role has to be above @${role.name} in Server Settings -> Roles.`);
+  }
+  if (!role.mentionable && guild.members.me && !guild.members.me.permissions.has(PermissionFlagsBits.MentionEveryone)) {
+    console.warn(`Warning: the bot needs "Mention @everyone, @here, and All Roles" in ${guild.name}, or new appeals can't ping @${role.name}.`);
+  }
+  console.log(`Appeal pings: on. Staff turn pings for @${role.name} on or off with the button from /${APPEAL_PING_PANEL_COMMAND_NAME}.`);
+}
+
 client.once(Events.ClientReady, async (readyClient) => {
   console.log(`Logged in as ${readyClient.user.tag}.`);
   if (process.env.RAILWAY_VOLUME_MOUNT_PATH) {
@@ -1540,6 +2097,20 @@ client.once(Events.ClientReady, async (readyClient) => {
       await checkCommandOnlyChannels(readyClient);
     } catch (err) {
       console.error('Checking the command-only channels failed:', err);
+    }
+  }
+  if (videoPingEnabled) {
+    try {
+      checkVideoPing(readyClient);
+    } catch (err) {
+      console.error('Checking /video-ping failed:', err);
+    }
+  }
+  if (appealsEnabled) {
+    try {
+      checkAppeals(readyClient);
+    } catch (err) {
+      console.error('Checking the appeal tickets failed:', err);
     }
   }
   await registerCommands(readyClient);
@@ -1604,6 +2175,31 @@ if (filesEnabled || bugEnabled) {
           : `Something went wrong: ${err.message}`;
       if (interaction.deferred || interaction.replied) await interaction.editReply(text).catch(() => {});
       else await interaction.reply({ content: text, flags: MessageFlags.Ephemeral }).catch(() => {});
+    });
+  });
+}
+
+if (videoPingEnabled) {
+  client.on(Events.InteractionCreate, (interaction) => {
+    if (!interaction.isChatInputCommand?.() || interaction.commandName !== VIDEO_PING_COMMAND_NAME) return;
+    runVideoPing(interaction).catch(async (err) => {
+      console.error('/video-ping failed:', err);
+      const text = `The ping was not sent: ${err.code === 50001 || err.code === 50013 ? "I can't post in this channel." : err.message}`;
+      if (interaction.deferred || interaction.replied) await interaction.editReply(text).catch(() => {});
+      else await interaction.reply({ content: text, flags: MessageFlags.Ephemeral }).catch(() => {});
+    });
+  });
+}
+
+if (appealsEnabled) {
+  client.on(Events.InteractionCreate, (interaction) => {
+    if (!isAppealInteraction(interaction)) return;
+    handleAppealInteraction(interaction).catch(async (err) => {
+      console.error('An appeal ticket action failed:', err);
+      const content = appealErrorText(interaction, err);
+      if (interaction.isModalSubmit?.() && interaction.deferred) await interaction.editReply(content).catch(() => {});
+      else if (interaction.deferred || interaction.replied) await interaction.followUp({ content, flags: MessageFlags.Ephemeral }).catch(() => {});
+      else await interaction.reply({ content, flags: MessageFlags.Ephemeral }).catch(() => {});
     });
   });
 }
