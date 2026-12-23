@@ -74,12 +74,16 @@ const config = {
   },
   appealStaffRoleIds: splitList(process.env.APPEAL_STAFF_ROLE_IDS),
   appealPingRoleId: splitList(process.env.APPEAL_PING_ROLE_ID)[0] ?? '',
+  appealLogChannelId: splitList(process.env.APPEAL_LOG_CHANNEL_ID)[0] ?? '',
+  appealTranscriptChannelId: splitList(process.env.APPEAL_TRANSCRIPT_CHANNEL_ID)[0] ?? '',
 };
 const filesEnabled = config.transcriptChannelId !== '';
 const bugEnabled = config.bugChannelIds.length > 0;
 const commandOnlyEnabled = config.commandOnlyChannelIds.length > 0;
 const videoPingEnabled = config.creatorRoleIds.length > 0 || config.videoPingRoleId !== '';
-const appealsEnabled = config.appealStaffRoleIds.length > 0 || config.appealPingRoleId !== '' || Object.values(config.appealCategoryIds).some(Boolean);
+const appealsEnabled =
+  config.appealStaffRoleIds.length > 0 ||
+  [config.appealPingRoleId, config.appealLogChannelId, config.appealTranscriptChannelId, ...Object.values(config.appealCategoryIds)].some(Boolean);
 if (bugEnabled) {
   if (Number.isNaN(config.bugCooldownSeconds) || config.bugCooldownSeconds < 0) problems.push('BUG_COOLDOWN_SECONDS must be a number of seconds, such as 60.');
   if (config.privateBugChannelIds.length > 0 && !config.bugStaffChannelId) {
@@ -107,6 +111,8 @@ if (appealsEnabled) {
   if (!config.appealCategoryIds.discordban) problems.push('APPEAL_DISCORD_BAN_CATEGORY_ID is empty. Appeal tickets need a category for each type.');
   if (!config.appealCategoryIds.discordwarn) problems.push('APPEAL_DISCORD_WARNING_CATEGORY_ID is empty. Appeal tickets need a category for each type.');
   if (config.appealStaffRoleIds.length === 0) problems.push('APPEAL_STAFF_ROLE_IDS is empty. Set it to the roles that may see and close appeal tickets.');
+  if (splitList(process.env.APPEAL_TRANSCRIPT_CHANNEL_ID).length > 1) problems.push('APPEAL_TRANSCRIPT_CHANNEL_ID takes one channel ID, not a list.');
+  if (splitList(process.env.APPEAL_LOG_CHANNEL_ID).length > 1) problems.push('APPEAL_LOG_CHANNEL_ID takes one channel ID, not a list.');
   if (splitList(process.env.APPEAL_PING_ROLE_ID).length > 1) problems.push('APPEAL_PING_ROLE_ID takes one role ID, not a list.');
   if (config.appealPingRoleId && config.appealStaffRoleIds.includes(config.appealPingRoleId)) {
     problems.push('APPEAL_PING_ROLE_ID is also in APPEAL_STAFF_ROLE_IDS. Make a separate role for it: the button takes this role away again when a moderator turns pings off.');
@@ -122,7 +128,7 @@ idsToCheck.push(...config.privateBugChannelIds);
 if (config.bugStaffChannelId) idsToCheck.push(config.bugStaffChannelId);
 idsToCheck.push(...config.commandOnlyChannelIds);
 idsToCheck.push(...config.creatorRoleIds, ...config.videoPingChannelIds, ...config.appealStaffRoleIds);
-idsToCheck.push(...[config.videoPingRoleId, config.appealPingRoleId, ...Object.values(config.appealCategoryIds)].filter(Boolean));
+idsToCheck.push(...[config.videoPingRoleId, config.appealPingRoleId, config.appealLogChannelId, config.appealTranscriptChannelId, ...Object.values(config.appealCategoryIds)].filter(Boolean));
 for (const id of idsToCheck) {
   if (!isDiscordId(id)) problems.push(`"${id}" is not a Discord ID. IDs are 17-20 digits: turn on Developer Mode and use "Copy ID".`);
 }
@@ -144,6 +150,7 @@ function loadState() {
 const state = loadState();
 state.tickets ??= {};
 state.appealCounts ??= {};
+state.appealTranscripts ??= {};
 for (const record of Object.values(state.tickets)) {
   delete record.items;
   record.copiedIds ??= [];
@@ -973,6 +980,7 @@ async function registerCommands(readyClient) {
   const appealGuild = appealsEnabled ? appealsGuild(readyClient) : null;
   if (appealGuild) add(appealGuild.id, appealPanelCommand());
   if (appealGuild && config.appealPingRoleId) add(appealGuild.id, appealPingPanelCommand());
+  if (appealGuild && config.appealTranscriptChannelId) add(appealGuild.id, transcriptCommand());
 
   for (const [guildId, commands] of byGuild) {
     const names = commands.map((c) => `/${c.name}`).join(' and ');
@@ -1656,6 +1664,7 @@ function checkVideoPing(readyClient) {
 
 const APPEAL_PANEL_COMMAND_NAME = 'appeal-panel';
 const APPEAL_PING_PANEL_COMMAND_NAME = 'appeal-ping-panel';
+const TRANSCRIPT_COMMAND_NAME = 'transcript';
 // "code" is the start of the ticket channel's name, for example gs-banned-001. Ticket names may only use lowercase letters, numbers and dashes.
 const APPEAL_TYPES = {
   gameban: { label: 'In-Game Ban', code: 'gs-banned', emoji: '🔨', color: 0xed4245, notice: 'ban', where: 'in-game' },
@@ -1665,6 +1674,9 @@ const APPEAL_TYPES = {
 };
 
 const TICKET_MEMBER_PERMISSIONS = ['ViewChannel', 'SendMessages', 'ReadMessageHistory', 'AttachFiles', 'EmbedLinks'];
+// Staff stay anonymous: they answer with Reply in the "Staff only" menu. Typing, reacting or opening a thread would show their name.
+const TICKET_STAFF_PERMISSIONS = ['ViewChannel', 'ReadMessageHistory'];
+const TICKET_STAFF_BLOCKED = ['SendMessages', 'AddReactions', 'CreatePublicThreads', 'CreatePrivateThreads', 'SendMessagesInThreads'];
 
 const appealsGuild = (readyClient) =>
   Object.values(config.appealCategoryIds)
@@ -1677,6 +1689,26 @@ function appealPanelCommand() {
     description: 'Post the message with the appeal buttons in this channel',
     defaultMemberPermissions: PermissionFlagsBits.ManageGuild,
     contexts: [0],
+  };
+}
+
+function transcriptCommand() {
+  return {
+    name: TRANSCRIPT_COMMAND_NAME,
+    description: 'Copy this appeal ticket, with its files and links, to a post in the transcript forum',
+    defaultMemberPermissions: PermissionFlagsBits.ManageMessages,
+    contexts: [0],
+    options: [
+      { type: 3, name: 'post', description: 'The forum post to put the transcript in (for example In-Game Ban)', required: true, autocomplete: true },
+      { type: 3, name: 'note', description: 'Your summary or decision, shown at the top of the transcript', required: false, maxLength: 1000 },
+      {
+        type: 7,
+        name: 'ticket',
+        description: 'The ticket to copy. Only needed when you run this outside the ticket',
+        required: false,
+        channelTypes: [ChannelType.GuildText],
+      },
+    ],
   };
 }
 
@@ -1783,35 +1815,60 @@ function appealCard(key, appeal) {
 }
 
 const appealButton = (action, label, style, userId) => ({ type: 2, style, label, custom_id: `appeal:${action}:${userId}` });
-const openTicketButtons = (userId) => ({ type: 1, components: [appealButton('close', 'Close ticket', 4, userId)] });
+// Everyone in a ticket sees the same buttons, so what only staff can do is in the private menu behind "Staff only".
+const openTicketButtons = (userId) => ({
+  type: 1,
+  components: [appealButton('askclose', 'Close ticket', 4, userId), { ...appealButton('menu', 'Staff only', 2, userId), emoji: { name: '🔒' } }],
+});
+const transcriptButton = (userId) => (config.appealTranscriptChannelId ? [appealButton('transcript', 'Save transcript', 2, userId)] : []);
+const staffMenuButtons = (userId) => ({
+  type: 1,
+  components: [appealButton('reply', 'Reply', 1, userId), ...transcriptButton(userId), appealButton('close', 'Close ticket', 4, userId)],
+});
 const closedTicketButtons = (userId) => ({
   type: 1,
-  components: [appealButton('reopen', 'Reopen', 2, userId), appealButton('delete', 'Delete ticket', 4, userId)],
+  components: [...transcriptButton(userId), appealButton('reopen', 'Reopen', 2, userId), appealButton('delete', 'Delete ticket', 4, userId)],
 });
 
 function isAppealInteraction(interaction) {
-  if (interaction.isChatInputCommand?.()) return [APPEAL_PANEL_COMMAND_NAME, APPEAL_PING_PANEL_COMMAND_NAME].includes(interaction.commandName);
-  return Boolean((interaction.isButton?.() || interaction.isModalSubmit?.()) && String(interaction.customId).startsWith('appeal:'));
+  if (interaction.isChatInputCommand?.()) return [APPEAL_PANEL_COMMAND_NAME, APPEAL_PING_PANEL_COMMAND_NAME, TRANSCRIPT_COMMAND_NAME].includes(interaction.commandName);
+  return Boolean((interaction.isButton?.() || interaction.isStringSelectMenu?.() || interaction.isModalSubmit?.()) && String(interaction.customId).startsWith('appeal:'));
 }
 
+const isAppealStaff = (interaction) =>
+  hasAnyRole(interaction, config.appealStaffRoleIds) || Boolean(interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels));
+
 async function handleAppealInteraction(interaction) {
-  if (interaction.isChatInputCommand?.()) return postAppealPanel(interaction);
+  if (interaction.isChatInputCommand?.()) return interaction.commandName === TRANSCRIPT_COMMAND_NAME ? runTranscriptCommand(interaction) : postAppealPanel(interaction);
   const [, action, value] = String(interaction.customId).split(':');
   if (action === 'form') return createAppealTicket(interaction, value);
   if (action === 'open') return openAppealForm(interaction, value);
   if (action === 'pings') return toggleAppealPings(interaction);
-  if (!hasAnyRole(interaction, config.appealStaffRoleIds) && !interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels)) {
-    await interaction.reply({ content: 'Only staff can do that.', flags: MessageFlags.Ephemeral });
+  // The person who opened the ticket may close it. Everything else is for staff.
+  const mayClose = ['askclose', 'close'].includes(action) && interaction.user.id === value;
+  if (!mayClose && !isAppealStaff(interaction)) {
+    await interaction.reply({ content: 'This button is only for the staff. You can write your message in this ticket as usual.', flags: MessageFlags.Ephemeral });
     return undefined;
   }
+  if (action === 'menu') return openStaffMenu(interaction, value);
+  if (action === 'reply') return openStaffReplyForm(interaction, value);
+  if (action === 'send') return sendStaffReply(interaction, value);
+  if (action === 'askclose') return askToCloseTicket(interaction, value);
   if (action === 'close') return closeAppealTicket(interaction, value);
   if (action === 'reopen') return reopenAppealTicket(interaction, value);
-  if (action === 'delete') return deleteAppealTicket(interaction);
+  if (action === 'transcript') return askForTranscriptPost(interaction);
+  if (action === 'post') return saveToPickedPost(interaction);
+  if (action === 'delete') return deleteAppealTicket(interaction, value);
+  if (action === 'forcedelete') return deleteAppealTicket(interaction, value, { withoutTranscript: true });
   return undefined;
 }
 
 function appealErrorText(interaction, err) {
+  if (interaction.commandName === TRANSCRIPT_COMMAND_NAME || /^appeal:(transcript|post):/.test(interaction.customId)) return `The transcript was not saved: ${err.message}`;
   if (interaction.isChatInputCommand?.()) return `The panel was not posted: ${err.code === 50001 || err.code === 50013 ? "I can't post in this channel." : err.message}`;
+  if (String(interaction.customId).startsWith('appeal:send:')) {
+    return `Your reply was not sent: ${err.code === 50001 || err.code === 50013 ? "I can't post in this channel." : err.message}`;
+  }
   if (interaction.isModalSubmit?.() || String(interaction.customId).startsWith('appeal:open:')) {
     return "Something went wrong, so your appeal was not sent. Please tell the staff, and try again later.";
   }
@@ -1931,6 +1988,8 @@ async function createAppealTicket(interaction, key) {
     if (open) return { existing: open };
     const number = nextAppealNumber(guild, key);
     const allow = TICKET_MEMBER_PERMISSIONS;
+    // Discord only lets a bot block permissions that it has itself.
+    const staffDeny = TICKET_STAFF_BLOCKED.filter((name) => guild.members.me?.permissions.has(name) ?? true);
     const created = await guild.channels
       .create({
         name: `${type.code}-${String(number).padStart(3, '0')}`,
@@ -1941,7 +2000,7 @@ async function createAppealTicket(interaction, key) {
           { id: guild.id, type: OverwriteType.Role, deny: [PermissionFlagsBits.ViewChannel] },
           { id: client.user.id, type: OverwriteType.Member, allow },
           { id: user.id, type: OverwriteType.Member, allow },
-          ...config.appealStaffRoleIds.filter((id) => guild.roles.cache.has(id)).map((id) => ({ id, type: OverwriteType.Role, allow })),
+          ...config.appealStaffRoleIds.filter((id) => guild.roles.cache.has(id)).map((id) => ({ id, type: OverwriteType.Role, allow: TICKET_STAFF_PERMISSIONS, deny: staffDeny })),
         ],
       })
       .catch((err) => {
@@ -1985,32 +2044,511 @@ async function createAppealTicket(interaction, key) {
   await interaction.editReply(reply);
 }
 
+const isAppealOpen = (channel, userId) => Boolean(channel?.permissionOverwrites?.cache.get(userId)?.allow.has(PermissionFlagsBits.ViewChannel));
+
+// Tickets never show which moderator did something, so it is written down where only the staff can see it.
+async function logStaffAction(interaction, ticketName, action, text = null) {
+  const who = interaction.user;
+  if (config.appealLogChannelId) {
+    try {
+      const log = await client.channels.fetch(config.appealLogChannelId);
+      await log.send({
+        content: `**${ticketName}** · <@${who.id}> (${escapeMd(who.username)}) ${action}`,
+        embeds: text ? [{ description: text, color: 0x5865f2 }] : [],
+        allowedMentions: { parse: [] },
+      });
+      return;
+    } catch (err) {
+      console.warn(`Could not post in APPEAL_LOG_CHANNEL_ID (${config.appealLogChannelId}): ${err.message}`);
+    }
+  }
+  console.log(`${ticketName}: ${who.username} (${who.id}) ${action}.`);
+}
+
+async function openStaffMenu(interaction, userId) {
+  const isOpen = isAppealOpen(interaction.channel, userId);
+  await interaction.reply({
+    content: isOpen
+      ? `**${interaction.channel.name}** · Only you can see this menu. **Reply** posts your message through the bot, without your name.`
+      : 'This ticket is closed. To open it again, press Reopen under the closing message.',
+    components: isOpen ? [staffMenuButtons(userId)] : [],
+    flags: MessageFlags.Ephemeral,
+  });
+}
+
+async function openStaffReplyForm(interaction, userId) {
+  if (!isAppealOpen(interaction.channel, userId)) {
+    await interaction.reply({ content: 'This ticket is closed, so the person would not see your reply. Reopen it first.', flags: MessageFlags.Ephemeral });
+    return;
+  }
+  const form = {
+    title: 'Reply as staff',
+    custom_id: `appeal:send:${userId}`,
+    components: [
+      {
+        type: 18,
+        label: 'Your message',
+        description: 'The bot posts this in the ticket. Your name is not shown.',
+        component: { type: 4, custom_id: 'text', style: 2, required: true, max_length: 1900 },
+      },
+      {
+        type: 18,
+        label: 'Files',
+        description: 'Optional. Check that your name is not in the picture or the file name.',
+        component: { type: 19, custom_id: 'media', min_values: 0, max_values: 5, required: false },
+      },
+    ],
+  };
+  await interaction.showModal({ toJSON: () => form });
+}
+
+const STAFF_REPLY_HEADING = '**Staff**';
+
+// Only the newest staff message keeps the button, so it stays close to the end of the ticket.
+async function removeOldStaffButtons(channel, newestId) {
+  const recent = await channel.messages.fetch({ limit: 50 }).catch(() => null);
+  for (const message of recent?.values() ?? []) {
+    if (message.id === newestId || message.author.id !== client.user.id || message.components.length === 0) continue;
+    if (message.content.startsWith(STAFF_REPLY_HEADING)) await message.edit({ components: [] }).catch(() => {});
+  }
+}
+
+async function sendStaffReply(interaction, userId) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const { channel } = interaction;
+  if (!isAppealOpen(channel, userId)) {
+    await interaction.editReply('This ticket was closed in the meantime, so your reply was not sent. Reopen it first.');
+    return;
+  }
+  const text = interaction.fields.getTextInputValue('text').trim();
+  const uploads = [...(interaction.fields.getUploadedFiles('media')?.values() ?? [])];
+  const { files, notAttached } = await downloadUploads(uploads, uploadLimitBytes(interaction.guild));
+  if (!text && files.length === 0) {
+    await interaction.editReply('Your message was empty, so nothing was sent.');
+    return;
+  }
+  const sent = await channel.send({
+    content: `${STAFF_REPLY_HEADING}\n${text}`,
+    files,
+    components: [openTicketButtons(userId)],
+    allowedMentions: { parse: [] },
+  });
+  await removeOldStaffButtons(channel, sent.id);
+  await logStaffAction(interaction, channel.name, `replied${files.length > 0 ? ` with ${files.length} file(s)` : ''}`, text);
+  if (notAttached.length > 0) {
+    await interaction.editReply(`Your message was sent, but these files could not be attached:\n${notAttached.map((f) => `${escapeMd(f.name)}: ${f.reason}`).join('\n')}`.slice(0, 2000));
+    return;
+  }
+  await interaction.deleteReply().catch(() => {});
+}
+
+async function askToCloseTicket(interaction, userId) {
+  if (!isAppealOpen(interaction.channel, userId)) {
+    await interaction.reply({ content: 'This ticket is already closed.', flags: MessageFlags.Ephemeral });
+    return;
+  }
+  await interaction.reply({
+    content:
+      interaction.user.id === userId
+        ? "Do you want to close this ticket? You won't be able to see it anymore, and only the staff can open it again."
+        : `Do you want to close this ticket? <@${userId}> won't be able to see it anymore.`,
+    components: [{ type: 1, components: [appealButton('close', 'Yes, close it', 4, userId)] }],
+    flags: MessageFlags.Ephemeral,
+    allowedMentions: { parse: [] },
+  });
+}
+
 async function closeAppealTicket(interaction, userId) {
+  const { channel } = interaction;
+  if (!isAppealOpen(channel, userId)) {
+    await interaction.reply({ content: 'This ticket is already closed.', flags: MessageFlags.Ephemeral });
+    return;
+  }
+  const byOpener = interaction.user.id === userId;
   await interaction.deferUpdate();
-  await interaction.channel.permissionOverwrites.delete(userId, `Ticket closed by ${interaction.user.username}`);
-  await interaction.editReply({ components: [] });
-  await interaction.channel.send({
-    content: `🔒 Closed by <@${interaction.user.id}>. <@${userId}> can no longer see this ticket.`,
+  await channel.permissionOverwrites.delete(userId, `Ticket closed by ${interaction.user.username}`);
+  await interaction.editReply({ content: 'You closed this ticket.', components: [] });
+  await logStaffAction(interaction, channel.name, byOpener ? 'closed their own ticket' : 'closed the ticket');
+
+  const saves = config.appealTranscriptChannelId !== '';
+  const closed = byOpener ? `🔒 <@${userId}> closed this ticket.` : `🔒 The staff closed this ticket. <@${userId}> can no longer see it.`;
+  const notice = await channel.send({
+    content: `${closed}${saves ? `\n-# 📄 Save the transcript before you delete this ticket: press Save transcript, or use /${TRANSCRIPT_COMMAND_NAME}.` : ''}`,
     components: [closedTicketButtons(userId)],
     allowedMentions: { parse: [] },
   });
+  if (!saves || !state.appealTranscripts[channel.id]) return;
+  // It was saved before, so the rest of the ticket goes to the same post.
+  try {
+    const result = await saveAppealTranscript(channel);
+    if (result) await notice.edit({ content: `${closed}\n📄 Transcript: ${result.header.url}`, allowedMentions: { parse: [] } });
+  } catch (err) {
+    console.error(`Could not update the transcript of #${channel.name}:`, err);
+  }
+}
+
+// A ticket's topic says what kind of appeal it is and who opened it.
+function readAppealTopic(channel) {
+  const userId = /<@(\d{17,20})>$/.exec(channel?.topic ?? '')?.[1];
+  const key = Object.keys(APPEAL_TYPES).find((k) => channel?.topic === appealTopic(k, userId));
+  return key ? { key, userId } : null;
+}
+
+const isAppealCard = (message) => message.author.id === client.user.id && Boolean(message.embeds[0]?.title?.endsWith(' Appeal'));
+
+async function messagesAfter(channel, lastId) {
+  const found = [];
+  let after = lastId;
+  for (;;) {
+    const page = await channel.messages.fetch({ limit: 100, after, cache: false });
+    const sorted = [...page.values()].sort((a, b) => (isNewer(a.id, b.id) ? 1 : -1));
+    found.push(...sorted);
+    if (page.size < 100) return found;
+    after = sorted.at(-1).id;
+  }
+}
+
+function transcriptEntry(message) {
+  const mine = message.author.id === client.user.id;
+  const time = discordTime(message.createdTimestamp);
+  const forwarded = [...(message.messageSnapshots?.values() ?? [])];
+  const files = [message, ...forwarded].flatMap((m) => [...(m.attachments?.values() ?? [])]);
+  if (isAppealCard(message)) return { text: files.length > 0 ? '**Screenshots from the form**' : '', files, counts: false };
+
+  let text = message.content ?? '';
+  let name = escapeMd(message.author.username);
+  if (mine) {
+    if (!text.startsWith(STAFF_REPLY_HEADING)) return { text: `-# ${text.split('\n')[0]} · ${time}`, files, counts: false };
+    name = 'Staff';
+    text = text.slice(STAFF_REPLY_HEADING.length).trim();
+  }
+  const parts = [text, ...forwarded.map((m) => `[forwarded message]${m.content ? `\n${m.content}` : ''}`), ...[...(message.stickers?.values() ?? [])].map((s) => `[sticker: ${s.name}]`)];
+  if (message.poll) parts.push(`[poll: ${message.poll.question?.text ?? ''}]`);
+  let body = parts.filter(Boolean).join('\n');
+  if (!body && files.length === 0) {
+    body = message.embeds.map((e) => [e.title, e.description].filter(Boolean).join('\n')).filter(Boolean).join('\n') || '[a message the bot cannot read]';
+  }
+  const edited = message.editedTimestamp && !mine ? ' (edited)' : '';
+  return { text: `**${name}** · ${time}${edited}${body ? `\n${body}` : ''}`, files, counts: true };
+}
+
+async function sendTranscriptFiles(message, entry, thread) {
+  const limit = uploadLimitBytes(thread.guild);
+  const ready = [];
+  const left = [];
+  for (const file of entry.files) {
+    const name = file.name || 'file';
+    if ((file.size ?? 0) > limit) {
+      left.push(name);
+      continue;
+    }
+    try {
+      const attachment = await fetchFile(file.url);
+      ready.push({ attachment, name, size: attachment.length });
+    } catch {
+      left.push(name);
+    }
+  }
+  const [first = '', ...rest] = chunkLines(entry.text.split('\n'), 1900);
+  let caption = first;
+  let copied = 0;
+  const send = async (group) => {
+    await thread.send({ content: caption, files: group.map(({ attachment, name }) => ({ attachment, name })), allowedMentions: { parse: [] } });
+    caption = '';
+    copied += group.length;
+  };
+  for (const group of groupForUpload(ready, limit)) {
+    try {
+      await send(group);
+    } catch (err) {
+      if (err.code !== 40005) throw err;
+      for (const one of group) {
+        try {
+          await send([one]);
+        } catch (single) {
+          if (single.code !== 40005) throw single;
+          left.push(one.name);
+        }
+      }
+    }
+  }
+  for (const chunk of [caption, ...rest].filter(Boolean)) await thread.send({ content: chunk, allowedMentions: { parse: [] } });
+  if (left.length > 0) {
+    const names = left.map((name) => `• ${escapeMd(name)}`).join('\n');
+    await thread.send({ content: `⚠️ Could not copy these files (the limit is ${toMb(limit)}), so the original message is forwarded below:\n${names}`.slice(0, 2000), allowedMentions: { parse: [] } });
+    await forwardMessage(message, thread).catch((err) => console.warn(`Could not forward a message with large files to the transcript: ${err.message}`));
+  }
+  return copied;
+}
+
+function transcriptFields(record) {
+  const fields = [
+    { name: 'Opened by', value: `<@${record.userId}> (${escapeMd(record.username)})`, inline: true },
+    { name: 'Opened', value: discordTime(record.openedAt), inline: true },
+    { name: 'Closed', value: record.closedAt ? discordTime(record.closedAt) : 'Still open', inline: true },
+    { name: 'Closed by', value: record.closedAt ? record.closedBy : '-', inline: true },
+    { name: 'Messages', value: String(record.messages), inline: true },
+    { name: 'Files and links', value: `${record.files} file(s), ${record.links} link(s)`, inline: true },
+  ];
+  if (record.note) fields.push({ name: 'Staff note', value: record.note });
+  return fields;
+}
+
+function noteClosing(record, messages) {
+  for (const message of messages) {
+    if (message.author.id !== client.user.id) continue;
+    if (message.content.startsWith('🔓')) record.closedAt = null;
+    if (!message.content.startsWith('🔒')) continue;
+    record.closedAt = message.createdTimestamp;
+    record.closedBy = message.content.startsWith(`🔒 <@${record.userId}>`) ? 'The person who opened it' : 'Staff';
+  }
+}
+
+async function copyToTranscript(record, entries, post) {
+  let waiting = [];
+  let lastId = record.lastId;
+  const flush = async () => {
+    if (waiting.length > 0) await post.send({ content: waiting.join('\n\n'), allowedMentions: { parse: [] } });
+    waiting = [];
+    record.lastId = lastId;
+    saveState();
+  };
+  for (const { message, ...entry } of entries) {
+    const alone = entry.files.length > 0 || entry.text.length > 1900;
+    const size = waiting.reduce((total, text) => total + text.length + 2, 0);
+    if (alone || size + entry.text.length > 1900) await flush();
+    if (entry.files.length > 0) {
+      record.files += await sendTranscriptFiles(message, entry, post);
+    } else if (alone) {
+      for (const chunk of chunkLines(entry.text.split('\n'), 1900)) await post.send({ content: chunk, allowedMentions: { parse: [] } });
+    } else if (entry.text) {
+      waiting.push(entry.text);
+    }
+    if (entry.counts) {
+      record.messages += 1;
+      record.links += (entry.text.match(/https?:\/\/[^\s<>]+/gi) ?? []).length;
+    }
+    lastId = message.id;
+    if (alone) await flush();
+  }
+  await flush();
+}
+
+const gone = (err) => {
+  if (err.code === 10003 || err.code === 10008) return null;
+  throw err;
+};
+
+// Copies a ticket to a forum post. If it is already in that post, only what is new gets added.
+// Returns null when there is no post to use yet. One transcript at a time, so two tickets never mix in one post.
+function saveAppealTranscript(ticket, { post = null, note = null } = {}) {
+  return withLock('transcripts', async () => {
+    const { key, userId } = readAppealTopic(ticket) ?? {};
+    let record = state.appealTranscripts[ticket.id];
+    let target = post;
+    let header = null;
+    if (record && (!post || post.id === record.postId)) {
+      target ??= await client.channels.fetch(record.postId).catch(gone);
+      header = target ? await target.messages.fetch({ message: record.headerId, force: true }).catch(gone) : null;
+    }
+    if (!header) record = null;
+    if (!target || (!record && !post)) return null;
+
+    const messages = await messagesAfter(ticket, record?.lastId ?? '0');
+    const entries = messages.map((message) => ({ message, ...(message.system ? { text: '', files: [], counts: false } : transcriptEntry(message)) }));
+    const isNew = !record;
+    const added = entries.some((entry) => entry.counts || entry.files.length > 0);
+    if (isNew) {
+      const user = await client.users.fetch(userId).catch(() => null);
+      const card = messages.find(isAppealCard)?.embeds[0];
+      const type = APPEAL_TYPES[key];
+      record = {
+        postId: target.id, headerId: null, userId, username: user?.username ?? 'unknown', openedAt: ticket.createdTimestamp,
+        closedAt: null, closedBy: 'Staff', messages: 0, files: 0, links: 0, note: null, lastId: '0',
+      };
+      header = await target.send({
+        embeds: [
+          {
+            title: `📄 ${ticket.name}`,
+            description: `**${type.label} Appeal**\n\n${card?.description ?? 'The form at the top of this ticket was deleted.'}`,
+            color: type.color,
+            fields: transcriptFields(record),
+            footer: { text: `User ID ${userId}` },
+          },
+        ],
+        allowedMentions: { parse: [] },
+      });
+      record.headerId = header.id;
+      state.appealTranscripts[ticket.id] = record;
+      saveState();
+    } else if (added) {
+      await target.send({ content: `📄 **${escapeMd(ticket.name)}** (continued) · [first part](${header.url})`, allowedMentions: { parse: [] } });
+    }
+
+    if (isNew || added) {
+      await copyToTranscript(record, entries, target);
+      await target.send({ content: `-# 🔚 End of ${escapeMd(ticket.name)}`, allowedMentions: { parse: [] } });
+    } else if (messages.length > 0) {
+      record.lastId = messages.at(-1).id;
+    }
+    noteClosing(record, messages);
+    if (note) record.note = note;
+    saveState();
+    await header.edit({ embeds: [{ ...header.embeds[0]?.toJSON(), fields: transcriptFields(record) }], allowedMentions: { parse: [] } });
+    return { post: target, header, record, changed: isNew || added };
+  });
+}
+
+async function appealForum() {
+  const forum = await client.channels.fetch(config.appealTranscriptChannelId).catch(() => null);
+  if (forum?.type !== ChannelType.GuildForum) throw new Error('APPEAL_TRANSCRIPT_CHANNEL_ID is not a forum channel I can see. Please tell an admin.');
+  return forum;
+}
+
+// Posts named after this kind of appeal come first, for example "In-Game Ban" in gs-banned-001.
+async function transcriptPosts(forum, ticket) {
+  const label = APPEAL_TYPES[readAppealTopic(ticket)?.key]?.label;
+  const fits = (post) => Boolean(label) && tagKey(post.name).includes(tagKey(label));
+  return [...(await forumPosts(forum))].sort((a, b) => Number(fits(b)) - Number(fits(a)));
+}
+
+async function autocompleteTranscriptPosts(interaction) {
+  const focused = interaction.options.getFocused(true);
+  if (focused.name !== 'post' || !isAppealStaff(interaction)) return interaction.respond([]);
+  const typed = String(focused.value ?? '').trim().toLowerCase();
+  const posts = (await transcriptPosts(await appealForum(), interaction.channel)).filter((post) => post.name.toLowerCase().includes(typed));
+  return interaction.respond(posts.slice(0, 25).map((post) => ({ name: post.name.slice(0, 100), value: post.id })));
+}
+
+async function runTranscriptCommand(interaction) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  if (!isAppealStaff(interaction)) {
+    await interaction.editReply('Only staff can save transcripts.');
+    return;
+  }
+  const picked = interaction.options.getChannel('ticket');
+  const ticket = picked ? (client.channels.cache.get(picked.id) ?? picked) : interaction.channel;
+  if (!readAppealTopic(ticket)) {
+    await interaction.editReply('That is not an appeal ticket, so nothing was saved. Run this inside the ticket, or pick the ticket in the "ticket" option.');
+    return;
+  }
+  const forum = await appealForum();
+  const value = interaction.options.getString('post');
+  const post = await findForumPost(forum, value);
+  if (!post) {
+    await interaction.editReply(`I can't find a post called "${value}" in <#${forum.id}>. Pick one from the list.`);
+    return;
+  }
+  await saveAndTell(interaction, ticket, post, interaction.options.getString('note')?.trim() || null);
+}
+
+async function askForTranscriptPost(interaction) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  if (!readAppealTopic(interaction.channel)) {
+    await interaction.editReply("This channel's topic was changed, so I can't tell whose appeal it is. Nothing was saved.");
+    return;
+  }
+  const forum = await appealForum();
+  const posts = await transcriptPosts(forum, interaction.channel);
+  if (posts.length === 0) {
+    await interaction.editReply(`There are no posts in <#${forum.id}> yet. Make one for each kind of appeal first, for example "In-Game Ban".`);
+    return;
+  }
+  await interaction.editReply({
+    content: `Where should the transcript of **${interaction.channel.name}** go?${posts.length > 25 ? ` These are the first 25 posts. Use /${TRANSCRIPT_COMMAND_NAME} to search all of them.` : ''}`,
+    components: [
+      {
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: 'appeal:post:pick',
+            placeholder: 'Pick a post',
+            options: posts.slice(0, 25).map((post) => ({ label: post.name.slice(0, 100), value: post.id })),
+          },
+        ],
+      },
+    ],
+  });
+}
+
+async function saveToPickedPost(interaction) {
+  await interaction.update({ content: '📄 Saving the transcript…', components: [] });
+  const post = await findForumPost(await appealForum(), interaction.values[0]);
+  if (!post) {
+    await interaction.editReply('That post was deleted. Press Save transcript again and pick another one.');
+    return;
+  }
+  await saveAndTell(interaction, interaction.channel, post, null);
+}
+
+async function saveAndTell(interaction, ticket, post, note) {
+  if (post.locked && !post.permissionsFor(client.user)?.has(PermissionFlagsBits.ManageThreads)) {
+    await interaction.editReply(`<#${post.id}> is locked, so I can't post in it. Unlock it, or give me Manage Threads in the transcript forum.`);
+    return;
+  }
+  let result;
+  try {
+    result = await saveAppealTranscript(ticket, { post, note });
+  } catch (err) {
+    console.error(`Could not save the transcript of #${ticket.name}:`, err);
+    const reason = err.code === 50001 || err.code === 50013 ? 'I need Send Messages in Posts, Embed Links, Attach Files and Read Message History in the transcript forum.' : err.message;
+    await interaction.editReply(`The transcript of **${ticket.name}** is not complete: ${reason}\nTry again with the same post, and I'll continue where I stopped.`);
+    return;
+  }
+  const { record, header, changed } = result;
+  await logStaffAction(interaction, ticket.name, `saved the transcript to <#${post.id}>`);
+  await interaction.editReply(
+    changed
+      ? `✅ Saved **${ticket.name}** to <#${post.id}>: ${record.messages} message(s), ${record.files} file(s), ${record.links} link(s).\n${header.url}`
+      : `Everything in **${ticket.name}** is already saved${note ? ', so I only updated the note' : ''}: ${header.url}`,
+  );
 }
 
 async function reopenAppealTicket(interaction, userId) {
   await interaction.deferUpdate();
   const allow = Object.fromEntries(TICKET_MEMBER_PERMISSIONS.map((name) => [name, true]));
   await interaction.channel.permissionOverwrites.edit(userId, allow, { type: OverwriteType.Member, reason: `Ticket reopened by ${interaction.user.username}` });
-  await interaction.editReply({ components: [] });
+  // The person can read this message again now, so the line about the transcript goes away.
+  await interaction.editReply({ content: interaction.message.content.split('\n')[0], components: [], allowedMentions: { parse: [] } });
+  await logStaffAction(interaction, interaction.channel.name, 'reopened the ticket');
   await interaction.channel.send({
-    content: `🔓 Reopened by <@${interaction.user.id}>. <@${userId}>, you can see this ticket again.`,
+    content: `🔓 The staff reopened this ticket. <@${userId}>, you can see it again.`,
     components: [openTicketButtons(userId)],
     allowedMentions: { users: [userId] },
   });
 }
 
-async function deleteAppealTicket(interaction) {
+async function deleteAppealTicket(interaction, userId, { withoutTranscript = false } = {}) {
+  const { channel } = interaction;
+  const { name } = channel;
+  if (isAppealOpen(channel, userId)) {
+    await interaction.reply({ content: 'This ticket is open. Close it first, then delete it.', flags: MessageFlags.Ephemeral });
+    return;
+  }
   await interaction.deferUpdate();
-  await interaction.channel.delete(`Ticket deleted by ${interaction.user.username}`);
+  if (config.appealTranscriptChannelId && !withoutTranscript) {
+    const refuse = (content) =>
+      interaction.followUp({
+        content,
+        components: [{ type: 1, components: [...transcriptButton(userId), appealButton('forcedelete', 'Delete without saving', 4, userId)] }],
+        flags: MessageFlags.Ephemeral,
+      });
+    try {
+      // Messages from after the last save are added first.
+      const saved = state.appealTranscripts[channel.id] ? await saveAppealTranscript(channel) : null;
+      if (!saved) {
+        await refuse("This ticket has no transcript yet, so I didn't delete it. Save the transcript first, or delete the ticket without one. Deleting can't be undone.");
+        return;
+      }
+    } catch (err) {
+      console.error(`Could not finish the transcript of #${name}, so it was not deleted:`, err);
+      await refuse("I couldn't add the newest messages to the transcript, so I didn't delete this ticket. Check my permissions in the transcript forum and try again.");
+      return;
+    }
+  }
+  await channel.delete(`Ticket deleted by ${interaction.user.username}`);
+  await logStaffAction(interaction, name, withoutTranscript ? 'deleted the ticket without saving the transcript' : 'deleted the ticket');
 }
 
 function checkAppeals(readyClient) {
@@ -2040,7 +2578,56 @@ function checkAppeals(readyClient) {
     );
   }
   console.log(`Appeal tickets: on in ${guild.name} (${places.join(', ')}). Post the buttons once with /${APPEAL_PANEL_COMMAND_NAME}.`);
+  const cannotBlock = TICKET_STAFF_BLOCKED.filter((name) => guild.members.me && !guild.members.me.permissions.has(name));
+  if (cannotBlock.length > 0) {
+    console.warn(
+      `Warning: the bot doesn't have ${cannotBlock.join(', ')} in ${guild.name}, so it can't block that for staff in tickets. ` +
+        'Staff who do it by accident would show their name.',
+    );
+  }
+  checkAppealLog(guild);
+  checkAppealTranscripts(readyClient);
   if (config.appealPingRoleId) checkAppealPings(guild);
+}
+
+function checkAppealTranscripts(readyClient) {
+  const id = config.appealTranscriptChannelId;
+  if (!id) {
+    console.log(`Appeal transcripts: off. Set APPEAL_TRANSCRIPT_CHANNEL_ID to a staff-only forum channel to turn on /${TRANSCRIPT_COMMAND_NAME}.`);
+    return;
+  }
+  const forum = readyClient.channels.cache.get(id);
+  if (forum?.type !== ChannelType.GuildForum) {
+    console.warn(`Warning: APPEAL_TRANSCRIPT_CHANNEL_ID ${id} is not a forum channel the bot can see, so transcripts can't be saved.`);
+    return;
+  }
+  if (forum.permissionsFor(forum.guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel)) {
+    console.warn(`Warning: everyone can see the forum #${forum.name}, and it has the full appeals. Hide it from @everyone.`);
+  }
+  const needed = ['ViewChannel', 'SendMessagesInThreads', 'EmbedLinks', 'AttachFiles', 'ReadMessageHistory'];
+  if (forum.guild.members.me && !forum.permissionsFor(forum.guild.members.me)?.has(needed)) {
+    console.warn(`Warning: in the forum #${forum.name} the bot needs View Channel, Send Messages in Posts, Embed Links, Attach Files and Read Message History.`);
+  }
+  console.log(`Appeal transcripts: on. Staff save tickets with /${TRANSCRIPT_COMMAND_NAME} to a post in the forum #${forum.name} (upload limit ${toMb(uploadLimitBytes(forum.guild))}).`);
+}
+
+function checkAppealLog(guild) {
+  if (!config.appealLogChannelId) {
+    console.log('Appeal log: only here in the Railway logs. Set APPEAL_LOG_CHANNEL_ID to a staff-only channel to see there which moderator replied.');
+    return;
+  }
+  const log = guild.channels.cache.get(config.appealLogChannelId);
+  if (!log?.isTextBased?.()) {
+    console.warn(`Warning: APPEAL_LOG_CHANNEL_ID ${config.appealLogChannelId} is not a text channel the bot can see in ${guild.name}.`);
+    return;
+  }
+  if (log.permissionsFor(guild.roles.everyone)?.has(PermissionFlagsBits.ViewChannel)) {
+    console.warn(`Warning: everyone can see #${log.name}, and it shows which moderator replied. Hide it from @everyone.`);
+  }
+  if (guild.members.me && !log.permissionsFor(guild.members.me)?.has(['ViewChannel', 'SendMessages', 'EmbedLinks'])) {
+    console.warn(`Warning: the bot needs View Channel, Send Messages and Embed Links in #${log.name}.`);
+  }
+  console.log(`Appeal log: #${log.name} shows which moderator replied, closed, reopened or deleted.`);
 }
 
 function checkAppealPings(guild) {
@@ -2192,7 +2779,19 @@ if (videoPingEnabled) {
 }
 
 if (appealsEnabled) {
+  client.on(Events.ChannelDelete, (channel) => {
+    if (!state.appealTranscripts[channel.id]) return;
+    delete state.appealTranscripts[channel.id];
+    saveState();
+  });
   client.on(Events.InteractionCreate, (interaction) => {
+    if (interaction.isAutocomplete?.() && interaction.commandName === TRANSCRIPT_COMMAND_NAME) {
+      autocompleteTranscriptPosts(interaction).catch((err) => {
+        console.error('Listing forum posts for /transcript failed:', err);
+        interaction.respond([]).catch(() => {});
+      });
+      return;
+    }
     if (!isAppealInteraction(interaction)) return;
     handleAppealInteraction(interaction).catch(async (err) => {
       console.error('An appeal ticket action failed:', err);
