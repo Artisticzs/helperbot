@@ -1,8 +1,8 @@
 {
-  "name": "ticket-notifier",
+  "name": "helperbot",
   "version": "1.0.0",
   "private": true,
-  "description": "DMs you when Ticket Tool opens a new ticket in your Discord server.",
+  "description": "Discord bot for ticket files, bug reports, video pings and appeal tickets.",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
